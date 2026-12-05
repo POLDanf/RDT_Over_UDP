@@ -1,4 +1,4 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Name: <your full name> (<your student number>), Andrew Ng (301456466)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -77,6 +77,15 @@ class Sender:
         self.failed = None
         self.maxRetries = 10
 
+        self.cwnd = 1
+        self.ssthresh = winSize
+        self.dupAckCount = 0
+        self.lastAckNum = None
+        # causes error in task 2 and task 5 tests for setting effective window to the bonus task even if proto == 'sr'
+        # self.window.setLimit(min(self.window.size, self.rcvWindow, int(self.cwnd)))
+        if self.protocol == "gbn":
+            self.window.setLimit(min(self.window.size, self.rcvWindow, max(1, int(self.cwnd))))
+
     def start(self):
         """Start the network thread.
 
@@ -154,10 +163,15 @@ class Sender:
                             out = nxt - base
                             with self.lock:
                                 self.rcvWindow = pkt.rcvWin
-                                win = min(self.window.size, self.rcvWindow)
+                                if self.protocol == "gbn":
+                                    cwndInt = max(1, int(self.cwnd))
+                                    win = min(self.window.size, self.rcvWindow, cwndInt)
+                                else:
+                                    cwndInt = None
+                                    win = min(self.window.size, self.rcvWindow)
                             self.window.setLimit(win)
                             
-                            segment.traceRecv(pkt, base, nxt, win)
+                            segment.traceRecv(pkt, base, nxt, win, cwnd=cwndInt)
                             #if (nxt > base and pkt.ackNum == segment.mask(base)):
                             #    self.window.getNext()
                             #    with self.lock:
@@ -173,6 +187,7 @@ class Sender:
                                 offset = (pkt.ackNum - segment.mask(base)) % segment.space()
                                 ackIdx = base + offset                             
                                 if self.protocol == "gbn":
+                                    newAck = ackIdx - base + 1;
                                     # mark acked for all segments within the range -> cummulative 
                                     for idx in range(base, ackIdx + 1):
                                         self.window.markAcked(idx)
@@ -181,6 +196,20 @@ class Sender:
                                         newBase = self.window.base
                                         newNext = self.window.next
                                     with self.lock:
+                                        # reset the dup ack tracking process when forward progress is made
+                                        self.dupAckCount = 0
+                                        self.lastAckNum = pkt.ackNum
+                                        # update cwnd once for every new ack segment either by slow start or congestion avoidance
+                                        for _ in range(newAck):
+                                            if self.cwnd < self.ssthresh:
+                                                self.cwnd += 1
+                                            else:
+                                                self.cwnd += 1/self.cwnd
+
+                                            cwndInt = max(1, int(self.cwnd))
+                                            win = min(self.window.size, self.rcvWindow, cwndInt)
+
+
                                         # reset self.timeout whenever base advances
                                         if newBase > base:
                                             self.timeout = 0
@@ -190,6 +219,7 @@ class Sender:
                                         # at least one segment was acknowledged (base moved forward), and there are still unacknowledged segments sitting in the window. -> timer must be restarted to give the new oldest unacknowledged segment a full interval before it times out
                                         elif newBase > base:
                                             self.deadline = time.monotonic() + config.RTO_INIT
+                                    self.window.setLimit(win)
                                 else:
                                     seg = self.window.get(ackIdx)
                                     if seg is not None: 
@@ -201,6 +231,31 @@ class Sender:
                                     if newBase > base:
                                         with self.lock:
                                             self.timeout = 0
+                            # checks for dup acks for the last ordered segment
+                            elif (out > 0) and (self.protocol == "gbn") and (base > 0) and (pkt.ackNum == segment.mask(base-1)):
+                                fastRet = False
+                                with self.lock:
+                                    if self.lastAckNum == pkt.ackNum:
+                                        self.dupAckCount+=1
+                                    else:
+                                        self.lastAckNum = pkt.ackNum
+                                        self.dupAckCount = 1
+                                    # 3rd dup ack == packet loss before rto expires
+                                    if self.dupAckCount == 3:
+                                        self.ssthresh = max(2, self.cwnd/2)
+                                        self.cwnd = self.ssthresh
+                                        fastRet = True
+                                        self.deadline = time.monotonic() + config.RTO_INIT
+                                    cwndInt = max(1, int(self.cwnd))
+                                    win = min(self.window.size, self.rcvWindow, cwndInt)
+
+
+                                self.window.setLimit(win)
+                                if fastRet:
+                                    seg = self.window.get(base)
+                                    if seg is not None:
+                                        self.sock.sendto(seg.pack(), self.channelAddr)
+                                        segment.traceSend(seg, base, nxt, win, cwnd=cwndInt)
                 
                 # whole window retransmission timer check                        
                 if self.protocol == "sr":
@@ -228,6 +283,7 @@ class Sender:
                                         self.running = False
                                         self.window.close()
                                         break
+                                cwndInt = None
                                 win = min(self.window.size, self.rcvWindow)
                         if expired:
                             # emit traceTimeout and retransmit only this single expired segment
@@ -264,7 +320,15 @@ class Sender:
                                     self.running = False
                                     self.window.close()
                                     break
-                                win = min(self.window.size, self.rcvWindow)
+                                # go back to slow start
+                                self.ssthresh = max(2, self.cwnd/2)
+                                self.cwnd = 1
+                                self.dupAckCount = 0
+
+                                cwndInt = max(1, int(self.cwnd))
+                                win = min(self.window.size, self.rcvWindow, cwndInt)
+
+                            self.window.setLimit(win)
                             # record timeout occurance: passes seq number of oldest outstanding segment, internal base index, next index
                             segment.traceTimeout(segment.mask(base), base, nxt)
                             # for every outstanding segment
@@ -274,7 +338,7 @@ class Sender:
                                 if (seg is not None):
                                     # retransmit segment
                                     self.sock.sendto(seg.pack(), self.channelAddr)
-                                    segment.traceSend(seg, base, nxt, win)
+                                    segment.traceSend(seg, base, nxt, win, cwnd=cwndInt)
         # create and start new thread: 
         # daemon = True: will not prevent program from exiting if the meain thread finishes
         self.network_thread = threading.Thread(target=network, daemon=True)
@@ -319,14 +383,21 @@ class Sender:
             base = self.window.base
             nxt = self.window.next
         with self.lock:
-            win = min(self.window.size, self.rcvWindow)
+            if self.protocol == "gbn":
+                cwndInt = max(1, int(self.cwnd))
+                win = max(nxt-base, min(self.window.size, self.rcvWindow, cwndInt))
+            else:
+                cwndInt = None
+                win = max(nxt-base, min(self.window.size, self.rcvWindow))
+
             if self.deadline is None:
                 # set retransmission deadline
                 self.deadline = time.monotonic() + config.RTO_INIT
             seg.deadline = time.monotonic() + config.RTO_INIT
             # send segment to receiver
             self.sock.sendto(seg.pack(), self.channelAddr)
-            segment.traceSend(seg, base, nxt, win)
+            # segment.traceSend(seg, base, nxt, win) # before the bonus
+            segment.traceSend(seg, base, nxt, win, cwnd=cwndInt)
         return True
 
     def close(self):
@@ -375,12 +446,18 @@ class Sender:
             base = self.window.base
             nxt = self.window.next
         with self.lock:
-            win = min(self.window.size, self.rcvWindow)
+            if self.protocol == "gbn":
+                cwndInt = max(1, int(self.cwnd))
+                win = max(nxt - base, min(self.window.size, self.rcvWindow, cwndInt))
+            else:
+                cwndInt = None
+                win = max(nxt - base, min(self.window.size, self.rcvWindow))
+
             if self.deadline is None:
                 self.deadline = time.monotonic() + config.RTO_INIT
             finseg.deadline = time.monotonic() + config.RTO_INIT
             self.sock.sendto(finseg.pack(), self.channelAddr)
-            segment.traceSend(finseg, base, nxt, win)
+            segment.traceSend(finseg, base, nxt, win, cwnd=cwndInt)
 
         # wait for FIN|ACK and shut down cleanly
         # wait a bounded time for the receiver's FIN|ACK, then stop the network thread
